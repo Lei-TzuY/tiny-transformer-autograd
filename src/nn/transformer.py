@@ -595,6 +595,8 @@ class GPT(Module):
         if idx.shape[0] != 1:
             raise ValueError("beam search currently supports batch size 1")
 
+        from .beam import _rank_beam_tokens
+
         beams = [(idx, 0.0)]
         for _ in range(max_new_tokens):
             candidates = []
@@ -602,7 +604,7 @@ class GPT(Module):
                 logits, _ = self.infer(sequence[:, -self.context_len:])
                 scaled = _temperature_scale_logits(logits[0, -1], temperature)
                 log_probs = _log_softmax(scaled)
-                best = np.argsort(log_probs)[-beam_width:]
+                best = _rank_beam_tokens(log_probs, beam_width)
                 for token in best:
                     extended = np.concatenate([sequence, [[token]]], axis=1)
                     candidates.append((extended, score + float(log_probs[token])))

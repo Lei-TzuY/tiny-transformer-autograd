@@ -12,6 +12,7 @@ storage with its source, and mutating one beam cannot affect siblings or the par
 
 import numpy as np
 
+from .beam import _rank_beam_tokens
 from .gpt_kv_cache import GPTKVCache, _model_versions, infer_gpt_with_kv_cache
 from .transformer import (
     GPT,
@@ -109,7 +110,7 @@ def beam_generate_gpt_with_kv_cache(
         for sequence, score, beam_logits, parent_cache, beam_mask in beams:
             scaled = _temperature_scale_logits(beam_logits[0, -1], temperature)
             log_probs = _log_softmax(scaled)
-            best = np.argsort(log_probs)[-beam_width:]
+            best = _rank_beam_tokens(log_probs, beam_width)
             for token in best:
                 extended = np.concatenate([sequence, [[token]]], axis=1)
                 extended_mask = None

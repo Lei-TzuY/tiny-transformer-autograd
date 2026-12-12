@@ -23,6 +23,7 @@ from .attention import (
     _scaled_dot_product_scores_np,
     _softmax,
 )
+from .grouped_attention import GroupedQueryAttention, _repeat_kv_heads_np
 from .kv_cache import KVCacheBuffer
 
 
@@ -68,7 +69,9 @@ def infer_with_kv_buffer(
         raise TypeError("buffer must be a KVCacheBuffer")
     if isinstance(attention, SelfAttention):
         if positions is not None:
-            raise TypeError("positions are only supported by MultiHeadAttention")
+            raise TypeError(
+                "positions are only supported by MultiHeadAttention or GroupedQueryAttention"
+            )
         return _infer_self_attention(attention, x, buffer, key_bias=key_bias)
     if isinstance(attention, MultiHeadAttention):
         return _infer_multi_head_attention(
@@ -78,7 +81,17 @@ def infer_with_kv_buffer(
             key_bias=key_bias,
             positions=positions,
         )
-    raise TypeError("attention must be SelfAttention or MultiHeadAttention")
+    if isinstance(attention, GroupedQueryAttention):
+        return _infer_grouped_query_attention(
+            attention,
+            x,
+            buffer,
+            key_bias=key_bias,
+            positions=positions,
+        )
+    raise TypeError(
+        "attention must be SelfAttention, MultiHeadAttention, or GroupedQueryAttention"
+    )
 
 
 def _infer_self_attention(attention, x, buffer, *, key_bias):
@@ -242,6 +255,125 @@ def _finish_multi_head_attention(
         scores = scores + key_bias
     weights = _softmax(scores)
     attended = weights @ value
+    attended = attended.transpose(0, 2, 1, 3).reshape(
+        batch,
+        query_len,
+        model_width,
+    )
+    return attention.out_proj.infer(attended)
+
+
+def _infer_grouped_query_attention(attention, x, buffer, *, key_bias, positions):
+    x = np.asarray(x)
+    if x.ndim != 3 or x.shape[-1] != attention.d_model:
+        raise ValueError(
+            "grouped-query attention input must have shape "
+            f"(batch, time, {attention.d_model})"
+        )
+    if not np.issubdtype(x.dtype, np.number) or np.issubdtype(
+        x.dtype, np.complexfloating
+    ):
+        raise TypeError("grouped-query attention input must be real numeric")
+    if not np.isfinite(x).all():
+        raise ValueError("grouped-query attention input must contain only finite values")
+
+    B, T, C = x.shape
+    if B == 0 or T == 0:
+        raise ValueError("grouped-query attention batch and time must be non-empty")
+
+    with buffer._lock:
+        Hq, Hkv, d_k = attention.num_query_heads, attention.num_kv_heads, attention.d_k
+        existing = _prepared_buffer_view(
+            buffer,
+            batch=B,
+            width=d_k,
+            heads=Hkv,
+        )
+        past_len = 0 if existing is None else existing["k"].shape[2]
+        _preflight_capacity(buffer, T)
+
+        Q = attention.W_q.infer(x).reshape(B, T, Hq, d_k).transpose(0, 2, 1, 3)
+        K_new = attention.W_k.infer(x).reshape(B, T, Hkv, d_k).transpose(0, 2, 1, 3)
+        V_new = attention.W_v.infer(x).reshape(B, T, Hkv, d_k).transpose(0, 2, 1, 3)
+
+        if attention.rope is not None:
+            if positions is None:
+                Q = attention.rope.rotate_np(Q, offset=past_len)
+                K_new = attention.rope.rotate_np(K_new, offset=past_len)
+            else:
+                Q = attention.rope.rotate_np(Q, positions=positions)
+                K_new = attention.rope.rotate_np(K_new, positions=positions)
+
+        if existing is None and not buffer.initialized:
+            output = _finish_grouped_query_attention(
+                attention,
+                Q,
+                K_new,
+                V_new,
+                past_len=0,
+                key_bias=key_bias,
+                batch=B,
+                query_len=T,
+                model_width=C,
+            )
+            live = buffer.append(K_new, V_new)
+            return output, live
+
+        entry_len = past_len
+        appended = False
+        try:
+            live = buffer.append(K_new, V_new)
+            appended = True
+            output = _finish_grouped_query_attention(
+                attention,
+                Q,
+                live["k"],
+                live["v"],
+                past_len=entry_len,
+                key_bias=key_bias,
+                batch=B,
+                query_len=T,
+                model_width=C,
+            )
+            return output, live
+        except BaseException:
+            if appended:
+                _rollback_visible_length(buffer, entry_len)
+            raise
+
+
+def _finish_grouped_query_attention(
+    attention,
+    query,
+    key,
+    value,
+    *,
+    past_len,
+    key_bias,
+    batch,
+    query_len,
+    model_width,
+):
+    # Preserve compact (B, num_kv_heads, T, d_k) storage in KVCacheBuffer;
+    # expand KV heads only for execution-time attention math.
+    key_attn = _repeat_kv_heads_np(key, attention.group_size)
+    value_attn = _repeat_kv_heads_np(value, attention.group_size)
+    scores = _scaled_dot_product_scores_np(
+        query,
+        key_attn.transpose(0, 1, 3, 2),
+        attention.scale,
+    )
+    scores += _causal_mask(query_len, key.shape[2], past_len)
+    if key_bias is not None:
+        key_bias = _prepare_mask(
+            key_bias,
+            scores.shape,
+            as_tensor=False,
+            name="attention key_bias",
+        )
+        scores = scores + key_bias
+    weights = _softmax(scores)
+    attended = weights @ value_attn
     attended = attended.transpose(0, 2, 1, 3).reshape(
         batch,
         query_len,

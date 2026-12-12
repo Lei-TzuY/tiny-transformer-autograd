@@ -31,7 +31,9 @@ from .attention import (
     _scaled_dot_product_scores_np,
     _softmax,
 )
+from .beam import _rank_beam_tokens
 from .gpt_kv_cache import _model_versions, _validate_keep_mask_through_model
+from .grouped_attention import GroupedQueryAttention, _repeat_kv_heads_np
 from .transformer import (
     GPT,
     _left_padded_positions,
@@ -567,7 +569,7 @@ def beam_generate_gpt_with_persistent_kv_cache(
         for sequence, score, beam_logits, parent_cache, beam_mask in beams:
             scaled = _temperature_scale_logits(beam_logits[0, -1], temperature)
             log_probs = _log_softmax(scaled)
-            best = np.argsort(log_probs)[-beam_width:]
+            best = _rank_beam_tokens(log_probs, beam_width)
             for token in best:
                 extended = np.concatenate([sequence, [[token]]], axis=1)
                 extended_mask = None
@@ -601,18 +603,28 @@ def beam_generate_gpt_with_persistent_kv_cache(
 
 
 def _infer_segmented_attention(attention, x, layer, *, key_bias, positions):
-    if not isinstance(attention, MultiHeadAttention):
-        raise TypeError("persistent GPT KV cache requires MultiHeadAttention blocks")
+    if isinstance(attention, MultiHeadAttention):
+        Hq = attention.num_heads
+        Hkv = attention.num_heads
+        group_size = 1
+    elif isinstance(attention, GroupedQueryAttention):
+        Hq = attention.num_query_heads
+        Hkv = attention.num_kv_heads
+        group_size = attention.group_size
+    else:
+        raise TypeError(
+            "persistent GPT KV cache requires MultiHeadAttention or GroupedQueryAttention blocks"
+        )
 
     layer._validate_internal_state()
     B, T, C = x.shape
-    H, d_k = attention.num_heads, attention.d_k
+    d_k = attention.d_k
     if T > layer.capacity - layer.length:
         raise OverflowError("persistent attention KV cache capacity exceeded")
 
-    Q = attention.W_q.infer(x).reshape(B, T, H, d_k).transpose(0, 2, 1, 3)
-    K_new = attention.W_k.infer(x).reshape(B, T, H, d_k).transpose(0, 2, 1, 3)
-    V_new = attention.W_v.infer(x).reshape(B, T, H, d_k).transpose(0, 2, 1, 3)
+    Q = attention.W_q.infer(x).reshape(B, T, Hq, d_k).transpose(0, 2, 1, 3)
+    K_new = attention.W_k.infer(x).reshape(B, T, Hkv, d_k).transpose(0, 2, 1, 3)
+    V_new = attention.W_v.infer(x).reshape(B, T, Hkv, d_k).transpose(0, 2, 1, 3)
 
     past_len = layer.length
     if attention.rope is not None:
@@ -631,9 +643,10 @@ def _infer_segmented_attention(attention, x, layer, *, key_bias, positions):
     scores = None
     offset = 0
     for key, _, part_len in parts:
+        key_attn = _repeat_kv_heads_np(key, group_size)
         part_scores = _scaled_dot_product_scores_np(
             Q,
-            key.transpose(0, 1, 3, 2),
+            key_attn.transpose(0, 1, 3, 2),
             attention.scale,
         )
         if scores is None:
@@ -660,7 +673,8 @@ def _infer_segmented_attention(attention, x, layer, *, key_bias, positions):
     attended = None
     offset = 0
     for _, value, part_len in parts:
-        contribution = weights[..., offset : offset + part_len] @ value
+        value_attn = _repeat_kv_heads_np(value, group_size)
+        contribution = weights[..., offset : offset + part_len] @ value_attn
         attended = contribution if attended is None else attended + contribution
         offset += part_len
     if attended is None or offset != total_len:
@@ -669,9 +683,10 @@ def _infer_segmented_attention(attention, x, layer, *, key_bias, positions):
     attended = attended.transpose(0, 2, 1, 3).reshape(B, T, C)
     output = attention.out_proj.infer(attended)
 
-    # Publish the immutable node only after projection, attention, softmax, value
-    # reduction and output projection all succeeded. A later GPT-layer failure can
-    # roll back by restoring only the layer head/metadata tuple.
+    # Publish the immutable node with compact (B, num_kv_heads, T, d_k) tensors
+    # only after projection, attention, softmax, value reduction and output
+    # projection all succeeded. A later GPT-layer failure can roll back by
+    # restoring only the layer head/metadata tuple.
     layer.append(K_new, V_new)
     return output
 
