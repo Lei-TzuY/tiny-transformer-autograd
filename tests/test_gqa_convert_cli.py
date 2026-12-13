@@ -152,3 +152,12 @@ def test_cli_conversion_does_not_perturb_process_rng(tmp_path):
     assert before[0] == after[0]
     np.testing.assert_array_equal(before[1], after[1])
     assert before[2:] == after[2:]
+
+def test_explicit_same_path_preserves_source_encoding(tmp_path):
+    path = tmp_path / "model.npz"
+    model = _model()
+    save_checkpoint(path, model, metadata=_metadata(model))
+    report = main([str(path), str(path), "--source-format", "pickle", "--kv-heads", "1"])
+    assert report["in_place"] is True
+    assert report["destination_format"] == "pickle"
+    assert read_checkpoint(path)["metadata"]["model_config"]["num_kv_heads"] == 1

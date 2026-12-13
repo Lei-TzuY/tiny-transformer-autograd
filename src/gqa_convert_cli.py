@@ -88,11 +88,12 @@ def build_parser():
 
 def convert_from_args(args):
     destination = args.source if args.destination is None else args.destination
+    in_place = os.path.normcase(os.path.abspath(os.fspath(args.source))) == os.path.normcase(os.path.abspath(os.fspath(destination)))
     source_format = _resolve_format(args.source_format, args.source)
     destination_format = _resolve_format(
         args.destination_format,
         destination,
-        fallback=source_format if args.destination is None else None,
+        fallback=source_format if in_place else None,
     )
 
     converted = convert_gpt_checkpoint_file(
@@ -110,8 +111,7 @@ def convert_from_args(args):
     return {
         "source_format": source_format,
         "destination_format": destination_format,
-        "in_place": os.path.abspath(os.fspath(args.source))
-        == os.path.abspath(os.fspath(destination)),
+        "in_place": in_place,
         "checkpoint_step": int(converted.get("step", 0)),
         "optimizer_type": converted.get("optimizer_type"),
         "query_heads": query_heads,
