@@ -161,3 +161,28 @@ def test_explicit_same_path_preserves_source_encoding(tmp_path):
     assert report["in_place"] is True
     assert report["destination_format"] == "pickle"
     assert read_checkpoint(path)["metadata"]["model_config"]["num_kv_heads"] == 1
+
+
+def test_equivalent_absolute_and_relative_paths_are_in_place(tmp_path, monkeypatch):
+    path = tmp_path / "model.npz"
+    model = _model()
+    save_checkpoint(path, model, metadata=_metadata(model))
+    monkeypatch.chdir(tmp_path)
+    report = main([str(path.resolve()), "model.npz", "--source-format", "pickle", "--kv-heads", "1"])
+    assert report["in_place"] is True
+    assert report["destination_format"] == "pickle"
+    assert read_checkpoint(path)["metadata"]["model_config"]["num_kv_heads"] == 1
+
+
+def test_explicit_destination_format_overrides_same_path_fallback(tmp_path):
+    path = tmp_path / "model.npz"
+    model = _model()
+    save_checkpoint(path, model, metadata=_metadata(model))
+    report = main(
+        [str(path), str(path), "--source-format", "pickle", "--destination-format", "safe", "--kv-heads", "1"]
+    )
+    assert report["in_place"] is True
+    assert report["destination_format"] == "safe"
+    assert read_safe_checkpoint(path)["metadata"]["model_config"]["num_kv_heads"] == 1
+    with pytest.raises(Exception):
+        read_checkpoint(path)
