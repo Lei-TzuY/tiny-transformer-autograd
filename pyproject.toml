@@ -17,8 +17,8 @@ tiny-train = "training_cli:main"
 tiny-train-safe = "training_cli:safe_main"
 tiny-stream = "streaming_cli:main"
 tiny-stream-benchmark = "streaming_benchmark:main"
-tiny-gqa-convert = "gqa_convert_cli:main"
-tiny-gqa-benchmark = "gqa_benchmark:main"
+tiny-gqa-convert = "gqa_convert_cli:console_main"
+tiny-gqa-benchmark = "gqa_benchmark:console_main"
 
 [tool.setuptools]
 package-dir = {"" = "src"}

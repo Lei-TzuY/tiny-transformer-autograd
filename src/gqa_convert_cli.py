@@ -140,5 +140,15 @@ def main(argv=None):
     return report
 
 
+def console_main(argv=None):
+    """Console-script entry point: run main() and report success as exit status 0.
+
+    main() returns the report for in-process callers; the generated console script
+    passes its return value to sys.exit(), so it must not receive the report dict.
+    """
+    main(argv)
+    return 0
+
+
 if __name__ == "__main__":
-    main()
+    raise SystemExit(console_main())
