@@ -14,6 +14,7 @@ import argparse
 from collections.abc import Mapping
 import os
 import sys
+import threading
 
 import numpy as np
 
@@ -22,6 +23,10 @@ from engine.safe_checkpoint import read_safe_checkpoint, save_safe_checkpoint
 
 
 _UNSET = object()
+# The adapters temporarily replace module globals of ``train`` and ``sys.argv``.
+# Overlapping runs in one process would install each other's checkpoint readers
+# (a safe run could resolve the trusted pickle reader), so runs are serialized.
+_ADAPTER_LOCK = threading.RLock()
 
 
 def _positive_int(text):
@@ -76,6 +81,9 @@ def _checkpoint_kv_heads(state):
         raise ValueError("checkpoint model_config num_heads must be positive")
 
     kv_heads = config.get("num_kv_heads", query_heads)
+    if kv_heads is None:
+        # GPT treats num_kv_heads=None as ordinary multi-head attention.
+        kv_heads = query_heads
     if isinstance(kv_heads, (bool, np.bool_)) or not isinstance(
         kv_heads, (int, np.integer)
     ):
@@ -131,7 +139,16 @@ def _gpt_factory(original_gpt, requested_kv_heads):
     return construct
 
 
-def _run(*, checkpoint_reader, checkpoint_writer):
+def _run(*, checkpoint_reader=None, checkpoint_writer=None):
+    """Run ``train.main`` with adapter patches; ``None`` selects train's own codec."""
+    with _ADAPTER_LOCK:
+        return _run_locked(
+            checkpoint_reader=checkpoint_reader,
+            checkpoint_writer=checkpoint_writer,
+        )
+
+
+def _run_locked(*, checkpoint_reader, checkpoint_writer):
     original_argv = sys.argv
     stripped_argv, requested_kv_heads = _extract_kv_heads(original_argv)
     help_requested = any(value in {"-h", "--help"} for value in stripped_argv[1:])
@@ -139,6 +156,10 @@ def _run(*, checkpoint_reader, checkpoint_writer):
     original_gpt = train.GPT
     original_reader = train.read_checkpoint
     original_writer = train.save_checkpoint
+    if checkpoint_reader is None:
+        checkpoint_reader = original_reader
+    if checkpoint_writer is None:
+        checkpoint_writer = original_writer
 
     def read_checkpoint(path):
         state = checkpoint_reader(path)
@@ -180,10 +201,9 @@ def _run(*, checkpoint_reader, checkpoint_writer):
 
 def main():
     """Run the trusted-pickle trainer with optional ``--kv-heads``."""
-    return _run(
-        checkpoint_reader=train.read_checkpoint,
-        checkpoint_writer=train.save_checkpoint,
-    )
+    # Resolve train's trusted codec only after acquiring the adapter lock, so a
+    # concurrently running adapter's temporary wrapper is never captured.
+    return _run(checkpoint_reader=None, checkpoint_writer=None)
 
 
 def safe_main():

@@ -312,3 +312,203 @@ def test_view_of_zero_batch_cache_is_locked():
     for array in _ndarray_chain(view["k"]):
         with pytest.raises(ValueError):
             array.flags.writeable = True
+
+
+# ---------------------------------------------------------------------------
+# Follow-up regressions from the independent review of the first fix
+
+
+def test_checkpoint_conversion_detaches_structured_scalar_object_field():
+    checkpoint, blob = _checkpoint_with_object_metadata()
+    payload = np.array([5.0])
+    records = np.zeros(1, dtype=[("payload", object)])
+    records[0] = (payload,)
+    blob[2] = records[0]
+    assert blob[2]["payload"] is payload
+
+    converted = convert_gpt_checkpoint_kv_heads(checkpoint, 4)
+    copied = converted["metadata"]["blob"][2]["payload"]
+    assert copied is not payload
+    payload[0] = 99.0
+    np.testing.assert_array_equal(copied, [5.0])
+
+
+def test_checkpoint_conversion_preserves_and_detaches_masked_metadata():
+    checkpoint, _ = _checkpoint_with_object_metadata()
+    masked = np.ma.array([10.0, 20.0], mask=[False, True], fill_value=-1.0)
+    checkpoint["metadata"]["masked"] = masked
+
+    converted = convert_gpt_checkpoint_kv_heads(checkpoint, 4)
+    copied = converted["metadata"]["masked"]
+    assert isinstance(copied, np.ma.MaskedArray)
+    np.testing.assert_array_equal(np.ma.getmaskarray(copied), [False, True])
+    assert copied.fill_value == -1.0
+
+    masked.mask[0] = True
+    np.ma.getdata(masked)[0] = 0.0
+    np.testing.assert_array_equal(np.ma.getmaskarray(copied), [False, True])
+    assert np.ma.getdata(copied)[0] == 10.0
+
+
+def test_view_base_chain_exposes_no_public_writable_storage():
+    cache = KVCacheBuffer(2)
+    view = cache.append(_chunk(value=1.0), _chunk(value=2.0))
+    for name in ("k", "v"):
+        terminal = view[name]
+        while isinstance(terminal, np.ndarray):
+            terminal = terminal.base
+        assert not isinstance(terminal, memoryview)
+        for attribute in dir(terminal):
+            if attribute.startswith("_"):
+                continue
+            assert not isinstance(
+                getattr(terminal, attribute), (np.ndarray, memoryview, bytearray)
+            ), attribute
+        assert memoryview(view[name]).readonly
+
+
+class _DecoyArray(np.ndarray):
+    """Subclass whose ``view`` hides the real data from a validator."""
+
+    def view(self, *args, **kwargs):
+        return np.zeros(self.shape, dtype=np.float64)
+
+
+def test_ndarray_subclass_cannot_hide_nan_from_cache_validation():
+    cache = KVCacheBuffer(2)
+    key = np.full((1, 2, 1, 3), np.nan).view(_DecoyArray)
+    with pytest.raises(ValueError):
+        cache.append(key, _chunk())
+    assert not cache.initialized
+
+
+def test_persistent_layer_rejects_masked_nan():
+    from nn.persistent_kv_cache import _PersistentLayerCache
+
+    layer = _PersistentLayerCache(2)
+    key = np.ma.array(np.array([[1.0, np.nan]]), mask=[[False, True]])
+    with pytest.raises((TypeError, ValueError)):
+        layer.append(key, np.ones((1, 2)))
+    assert layer.length == 0
+
+
+def _tokens(*values):
+    return np.array([list(values)], dtype=np.int64)
+
+
+def test_gpt_kv_cache_rejects_mask_that_changes_cached_key_visibility():
+    from nn import fork_gpt_kv_cache, infer_gpt_with_kv_cache
+
+    model = _gpt()
+    cache = GPTKVCache(model)
+    infer_gpt_with_kv_cache(
+        model, _tokens(1, 2), cache, attention_mask=np.array([[True, True]])
+    )
+    with pytest.raises(ValueError, match="cached"):
+        infer_gpt_with_kv_cache(
+            model, _tokens(3), cache, attention_mask=np.array([[False, True, True]])
+        )
+    assert cache.length == 2
+
+    child = fork_gpt_kv_cache(cache)
+    with pytest.raises(ValueError, match="cached"):
+        infer_gpt_with_kv_cache(
+            model, _tokens(3), child, attention_mask=np.array([[False, True, True]])
+        )
+    assert child.length == 2
+
+    infer_gpt_with_kv_cache(
+        model, _tokens(3), cache, attention_mask=np.array([[True, True, True]])
+    )
+    assert cache.length == 3
+    infer_gpt_with_kv_cache(model, _tokens(4), cache)
+    assert cache.length == 4
+
+    padded = GPTKVCache(model)
+    infer_gpt_with_kv_cache(
+        model, _tokens(1, 2), padded, attention_mask=np.array([[False, True]])
+    )
+    with pytest.raises(ValueError, match="cached"):
+        infer_gpt_with_kv_cache(model, _tokens(3), padded)
+    padded.truncate(1)
+    with pytest.raises(ValueError, match="cached"):
+        infer_gpt_with_kv_cache(
+            model, _tokens(3), padded, attention_mask=np.array([[True, True]])
+        )
+    infer_gpt_with_kv_cache(
+        model, _tokens(3), padded, attention_mask=np.array([[False, True]])
+    )
+    assert padded.length == 2
+
+
+def test_persistent_cache_rejects_mask_that_changes_cached_key_visibility():
+    from nn import PersistentGPTKVCache, infer_gpt_with_persistent_kv_cache
+
+    model = _gpt()
+    cache = PersistentGPTKVCache(model)
+    infer_gpt_with_persistent_kv_cache(
+        model, _tokens(1, 2), cache, attention_mask=np.array([[True, True]])
+    )
+    with pytest.raises(ValueError, match="cached"):
+        infer_gpt_with_persistent_kv_cache(
+            model, _tokens(3), cache, attention_mask=np.array([[False, True, True]])
+        )
+    assert cache.length == 2
+    child = cache.fork()
+    with pytest.raises(ValueError, match="cached"):
+        infer_gpt_with_persistent_kv_cache(
+            model, _tokens(3), child, attention_mask=np.array([[False, True, True]])
+        )
+    infer_gpt_with_persistent_kv_cache(model, _tokens(3), child)
+    assert child.length == 3
+
+
+def test_training_adapters_do_not_overlap_and_main_resolves_trusted_reader(monkeypatch):
+    import sys
+
+    import train
+    import training_cli
+
+    monkeypatch.setattr(sys, "argv", ["tiny-train"])
+    monkeypatch.setattr(train, "read_checkpoint", lambda path: {"marker": "trusted"})
+    monkeypatch.setattr(training_cli, "read_safe_checkpoint", lambda path: {"marker": "safe"})
+
+    safe_entered = threading.Event()
+    release_safe = threading.Event()
+    main_entered = threading.Event()
+    seen = {}
+
+    def fake_main():
+        name = threading.current_thread().name
+        if name == "safe":
+            safe_entered.set()
+            release_safe.wait(timeout=5.0)
+        else:
+            main_entered.set()
+        seen[name] = train.read_checkpoint("checkpoint")["marker"]
+        return 0
+
+    monkeypatch.setattr(train, "main", fake_main)
+    safe_thread = threading.Thread(target=training_cli.safe_main, name="safe")
+    main_thread = threading.Thread(target=training_cli.main, name="main")
+    try:
+        safe_thread.start()
+        assert safe_entered.wait(timeout=5.0)
+        main_thread.start()
+        entered_while_safe_ran = main_entered.wait(timeout=0.3)
+    finally:
+        release_safe.set()
+        safe_thread.join(timeout=5.0)
+        main_thread.join(timeout=5.0)
+
+    assert not safe_thread.is_alive() and not main_thread.is_alive()
+    assert not entered_while_safe_ran
+    assert seen == {"safe": "safe", "main": "trusted"}
+    assert train.read_checkpoint("checkpoint")["marker"] == "trusted"
+
+
+def test_checkpoint_kv_heads_treats_null_as_query_heads():
+    import training_cli
+
+    state = {"metadata": {"model_config": {"num_heads": 4, "num_kv_heads": None}}}
+    assert training_cli._checkpoint_kv_heads(state) == 4

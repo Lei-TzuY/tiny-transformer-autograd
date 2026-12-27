@@ -49,6 +49,7 @@ def fork_gpt_kv_cache(cache):
         if initialized and length > 0:
             snapshots = [buffer.snapshot() for buffer in cache._buffers]
         versions = cache._model_versions
+        key_keep = None if cache._key_keep is None else cache._key_keep.copy()
         model = cache._model
 
     child = GPTKVCache(model)
@@ -60,6 +61,7 @@ def fork_gpt_kv_cache(cache):
     for buffer, entry in zip(child._buffers, snapshots):
         buffer.append(entry["k"], entry["v"])
     child._model_versions = tuple(versions)
+    child._key_keep = key_keep
     initialized, child_length = child._state_unlocked()
     if not initialized or child_length != length:
         raise RuntimeError("forked GPT KV cache postcondition failed")

@@ -39,6 +39,9 @@ class GPTKVCache:
         self._capacity = model.context_len
         self._buffers = [KVCacheBuffer(self._capacity) for _ in model.blocks]
         self._model_versions = None
+        # Keep mask (batch, length) the cached K/V were computed under; ``None``
+        # while empty. A later call must not change these keys' visibility.
+        self._key_keep = None
         self._lock = threading.RLock()
 
     @property
@@ -97,6 +100,7 @@ class GPTKVCache:
                 for buffer in self._buffers:
                     buffer.clear()
             self._model_versions = None
+            self._key_keep = None
             return self
 
     def truncate(self, length):
@@ -111,6 +115,7 @@ class GPTKVCache:
             if not initialized:
                 if length == 0:
                     self._model_versions = None
+                    self._key_keep = None
                     return self
                 raise ValueError("cannot truncate an uninitialized GPT cache to non-zero length")
             if length > current:
@@ -119,6 +124,9 @@ class GPTKVCache:
                 buffer.truncate(length)
             if length == 0:
                 self._model_versions = None
+                self._key_keep = None
+            elif self._key_keep is not None:
+                self._key_keep = self._key_keep[:, :length].copy()
             return self
 
     def _assert_model(self, model):
@@ -231,6 +239,9 @@ def infer_gpt_with_kv_cache(
                 (batch, past_len + time),
             )
             key_bias = np.where(keep, 0.0, -np.inf)[:, np.newaxis, np.newaxis, :]
+        else:
+            keep = np.ones((batch, past_len + time), dtype=bool)
+        _check_cached_key_visibility(cache._key_keep, keep, past_len)
 
         if position_ids is None:
             positions = np.arange(past_len, past_len + time, dtype=np.int64)
@@ -241,6 +252,7 @@ def infer_gpt_with_kv_cache(
 
         entry_states = cache._entry_state_unlocked()
         entry_versions = cache._model_versions
+        entry_keep = cache._key_keep
         try:
             x = model.token_emb.infer(idx)
             if model.pos_emb is not None:
@@ -267,8 +279,10 @@ def infer_gpt_with_kv_cache(
             if not initialized or final_len != past_len + time:
                 raise RuntimeError("GPT KV cache postcondition failed")
             cache._model_versions = after_versions if final_len > 0 else None
+            cache._key_keep = np.array(keep, dtype=bool, copy=True) if final_len > 0 else None
             return logits, cache
         except BaseException:
+            cache._key_keep = entry_keep
             try:
                 cache._restore_unlocked(entry_states, entry_versions)
             except BaseException as rollback_exc:
@@ -419,6 +433,27 @@ def _model_versions(model):
             raise RuntimeError(f"model tensor {name!r} has invalid mutation-version metadata")
         result.append((name, identity, version))
     return tuple(result)
+
+
+def _check_cached_key_visibility(cached_keep, keep, past_len):
+    """Reject a mask that changes which already-cached keys are visible.
+
+    Cached K/V of later layers were computed under the earlier mask, so hiding or
+    revealing a cached key afterwards would silently mix two different masks.
+    ``cached_keep`` is ``None`` only for an empty cache. A batch-size mismatch is
+    left to the cache layout checks, which report it precisely.
+    """
+    if past_len == 0 or cached_keep is None:
+        return
+    if cached_keep.shape[0] != keep.shape[0]:
+        return
+    if cached_keep.shape[1] != past_len or not np.array_equal(
+        keep[:, :past_len], cached_keep
+    ):
+        raise ValueError(
+            "attention_mask must keep the cached keys' visibility unchanged; "
+            "the cached K/V were computed under a different mask"
+        )
 
 
 def _validate_keep_mask_through_model(attention_mask, expected_shape):

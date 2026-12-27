@@ -224,6 +224,10 @@ def _snapshot_value(value, *, path, active):
     if isinstance(value, np.ndarray):
         return _snapshot_array(value, path=path, active=active)
     if isinstance(value, np.generic):
+        if value.dtype.hasobject:
+            # A structured scalar with object fields references objects that a
+            # scalar copy would share; snapshot it as a 0-d array instead.
+            return _snapshot_array(np.array(value), path=path, active=active)[()]
         return value.copy()
     if isinstance(value, Mapping):
         marker = id(value)
@@ -282,7 +286,28 @@ def _snapshot_array(value, *, path, active):
     object array, so nested arrays/containers would stay shared with the source
     checkpoint and a later mutation of the source would silently change the result.
     """
-    base = value.view(np.ndarray)
+    if isinstance(value, np.ma.MaskedArray):
+        # Keep the mask: dropping it would silently turn masked entries into
+        # ordinary visible metadata values in the converted checkpoint.
+        marker = id(value)
+        if marker in active:
+            raise ValueError(f"cyclic masked array is not supported at {path}")
+        active.add(marker)
+        try:
+            data = _snapshot_array(np.ma.getdata(value), path=path, active=active)
+            mask = np.ma.getmask(value)
+            if mask is not np.ma.nomask:
+                mask = np.array(mask, copy=True, subok=False)
+            return np.ma.MaskedArray(
+                data,
+                mask=mask,
+                fill_value=value.fill_value,
+                hard_mask=value.hardmask,
+                copy=False,
+            )
+        finally:
+            active.remove(marker)
+    base = np.ndarray.view(value, np.ndarray)
     if not base.dtype.hasobject:
         return np.array(base, copy=True, subok=False)
     marker = id(value)

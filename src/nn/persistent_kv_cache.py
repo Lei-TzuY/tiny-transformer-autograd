@@ -32,7 +32,11 @@ from .attention import (
     _softmax,
 )
 from .beam import _rank_beam_tokens
-from .gpt_kv_cache import _model_versions, _validate_keep_mask_through_model
+from .gpt_kv_cache import (
+    _check_cached_key_visibility,
+    _model_versions,
+    _validate_keep_mask_through_model,
+)
 from .grouped_attention import GroupedQueryAttention, _repeat_kv_heads_np
 from .transformer import (
     GPT,
@@ -199,10 +203,8 @@ class _PersistentLayerCache:
             raise ValueError("key and value must contain the same number of time steps")
         if key.shape[-2] == 0:
             raise ValueError("persistent cache append must contain at least one time step")
-        return (
-            np.array(key, copy=True, order="C", subok=False),
-            np.array(value, copy=True, order="C", subok=False),
-        )
+        # _validate_kv_array already returned detached plain copies.
+        return key, value
 
     def _validate_internal_state(self):
         """Validate only O(1) metadata needed by length/state/fork operations.
@@ -290,6 +292,7 @@ class PersistentGPTKVCache:
         self._capacity = model.context_len
         self._layers = [_PersistentLayerCache(self._capacity) for _ in model.blocks]
         self._model_versions = None
+        self._key_keep = None
         self._lock = threading.RLock()
 
     @property
@@ -350,6 +353,7 @@ class PersistentGPTKVCache:
             for layer in self._layers:
                 layer.clear()
             self._model_versions = None
+            self._key_keep = None
             return self
 
     def fork(self):
@@ -442,6 +446,7 @@ def fork_persistent_gpt_kv_cache(cache):
 
         states = cache._entry_state_unlocked()
         versions = cache._model_versions
+        key_keep = None if cache._key_keep is None else cache._key_keep.copy()
         model = cache._model
 
     child = PersistentGPTKVCache(model)
@@ -449,6 +454,7 @@ def fork_persistent_gpt_kv_cache(cache):
         for layer, state in zip(child._layers, states):
             layer.restore_state(state)
         child._model_versions = versions
+        child._key_keep = key_keep
         child._state_unlocked()
     return child
 
@@ -491,6 +497,9 @@ def infer_gpt_with_persistent_kv_cache(
                 (batch, past_len + time),
             )
             key_bias = np.where(keep, 0.0, -np.inf)[:, np.newaxis, np.newaxis, :]
+        else:
+            keep = np.ones((batch, past_len + time), dtype=bool)
+        _check_cached_key_visibility(cache._key_keep, keep, past_len)
 
         if position_ids is None:
             positions = np.arange(past_len, past_len + time, dtype=np.int64)
@@ -501,6 +510,7 @@ def infer_gpt_with_persistent_kv_cache(
 
         entry_states = cache._entry_state_unlocked()
         entry_versions = cache._model_versions
+        entry_keep = cache._key_keep
         try:
             x = model.token_emb.infer(idx)
             if model.pos_emb is not None:
@@ -527,8 +537,10 @@ def infer_gpt_with_persistent_kv_cache(
             if not initialized or final_len != past_len + time:
                 raise RuntimeError("persistent GPT KV cache postcondition failed")
             cache._model_versions = after_versions
+            cache._key_keep = np.array(keep, dtype=bool, copy=True)
             return logits, cache
         except BaseException:
+            cache._key_keep = entry_keep
             try:
                 cache._restore_unlocked(entry_states, entry_versions)
             except BaseException as rollback_exc:
@@ -729,15 +741,21 @@ def _advance_child(model, sequence, mask, cache):
 
 
 def _validate_kv_array(name, value):
+    """Return a validated plain C-ordered copy of ``value`` (see kv_cache)."""
     if not isinstance(value, np.ndarray):
         raise TypeError(f"{name} must be a NumPy array")
-    if value.ndim < 2:
+    if isinstance(value, np.ma.MaskedArray):
+        raise TypeError(f"{name} must not be a masked array")
+    copy = np.array(value, copy=True, order="C", subok=False)
+    if type(copy) is not np.ndarray:
+        raise TypeError(f"{name} must be a plain NumPy array")
+    if copy.ndim < 2:
         raise ValueError(f"{name} must have at least two dimensions")
-    if not np.issubdtype(value.dtype, np.floating):
+    if not np.issubdtype(copy.dtype, np.floating):
         raise TypeError(f"{name} must have a real floating dtype")
-    if not np.isfinite(value).all():
+    if not np.isfinite(copy).all():
         raise ValueError(f"{name} must contain only finite values")
-    return value
+    return copy
 
 
 def _layout_without_time(shape):

@@ -173,8 +173,8 @@ class KVCacheBuffer:
             return self
 
     def _snapshot_chunk(self, key, value):
-        key = _validate_array("key", key)
-        value = _validate_array("value", value)
+        key = _detached_validated_copy("key", key)
+        value = _detached_validated_copy("value", value)
         if key.ndim != value.ndim:
             raise ValueError("key and value must have the same rank")
         if key.shape[:-2] != value.shape[:-2]:
@@ -184,11 +184,9 @@ class KVCacheBuffer:
         if key.shape[-2] == 0:
             raise ValueError("cache append must contain at least one time step")
 
-        # Always detach from caller storage before capacity/layout preflight and commit.
-        return (
-            np.array(key, copy=True, order="C", subok=False),
-            np.array(value, copy=True, order="C", subok=False),
-        )
+        # Both are already detached plain copies, validated before capacity/layout
+        # preflight and commit.
+        return key, value
 
     def _allocate_storage(self, key, value):
         k_shape = key.shape[:-2] + (self._capacity, key.shape[-1])
@@ -249,36 +247,55 @@ class KVCacheBuffer:
             )
 
 
-def _validate_array(name, value):
+def _detached_validated_copy(name, value):
+    """Return a plain C-ordered copy of ``value`` after validating that copy.
+
+    Every check runs on the detached ``np.ndarray`` that will actually be written,
+    so an ndarray subclass cannot present different data, shape or dtype to the
+    checks than to the copy.
+    """
     if not isinstance(value, np.ndarray):
         raise TypeError(f"{name} must be a NumPy array")
     if isinstance(value, np.ma.MaskedArray):
         # The cache stores plain arrays; a mask would be dropped and masked
         # entries (possibly NaN/inf) would be written as ordinary values.
         raise TypeError(f"{name} must not be a masked array")
-    if value.ndim < 2:
+    copy = np.array(value, copy=True, order="C", subok=False)
+    if type(copy) is not np.ndarray:
+        raise TypeError(f"{name} must be a plain NumPy array")
+    if copy.ndim < 2:
         raise ValueError(f"{name} must have at least two dimensions")
-    if not np.issubdtype(value.dtype, np.floating):
+    if not np.issubdtype(copy.dtype, np.floating):
         raise TypeError(f"{name} must have a real floating dtype")
-    # Check the raw data so an ndarray subclass cannot hide values from isfinite.
-    if not np.isfinite(value.view(np.ndarray)).all():
+    if not np.isfinite(copy).all():
         raise ValueError(f"{name} must contain only finite values")
-    return value
+    return copy
 
 
 def _readonly_alias(storage):
     """Return a read-only array sharing ``storage`` that cannot be made writable.
 
     A plain ``view()`` with ``writeable = False`` can be flipped back to writable by
-    any caller because its owner is writable. Building the alias on a read-only
-    memoryview leaves no writable owner in its base chain.
+    any caller because its owner is writable, and a read-only memoryview still
+    exposes its writable exporter through ``.obj``. The alias is instead created
+    from a read-only ``__array_interface__`` export whose only reference to the
+    storage is private, so the public base chain has no writable owner.
     """
     if storage.size == 0:
         return np.frombuffer(b"", dtype=storage.dtype).reshape(storage.shape)
-    if not storage.flags.c_contiguous:
-        raise RuntimeError("cache backing storage must be C-contiguous")
-    buffer = memoryview(storage).cast("B").toreadonly()
-    return np.frombuffer(buffer, dtype=storage.dtype).reshape(storage.shape)
+    return np.asarray(_ReadOnlyExport(storage))
+
+
+class _ReadOnlyExport:
+    """Read-only array-interface export that keeps the backing storage alive."""
+
+    __slots__ = ("_owner", "__array_interface__")
+
+    def __init__(self, owner):
+        self._owner = owner
+        interface = dict(owner.__array_interface__)
+        interface["data"] = (interface["data"][0], True)
+        self.__array_interface__ = interface
 
 
 def _layout_without_time(shape):
