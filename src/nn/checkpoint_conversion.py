@@ -222,7 +222,7 @@ def _snapshot_mapping(mapping, *, path):
 
 def _snapshot_value(value, *, path, active):
     if isinstance(value, np.ndarray):
-        return np.array(value, copy=True, subok=False)
+        return _snapshot_array(value, path=path, active=active)
     if isinstance(value, np.generic):
         return value.copy()
     if isinstance(value, Mapping):
@@ -273,3 +273,39 @@ def _snapshot_value(value, *, path, active):
     # detached above; safe-checkpoint output will independently reject any value
     # its non-executable format cannot encode.
     return value
+
+
+def _snapshot_array(value, *, path, active):
+    """Copy an array; object-dtype elements are snapshotted recursively.
+
+    A plain ``np.array(copy=True)`` copies only the element references of an
+    object array, so nested arrays/containers would stay shared with the source
+    checkpoint and a later mutation of the source would silently change the result.
+    """
+    base = value.view(np.ndarray)
+    if not base.dtype.hasobject:
+        return np.array(base, copy=True, subok=False)
+    marker = id(value)
+    if marker in active:
+        raise ValueError(f"cyclic object array is not supported at {path}")
+    active.add(marker)
+    try:
+        if base.dtype.names is None:
+            flat_source = base.reshape(-1)
+            flat = np.empty(flat_source.shape, dtype=base.dtype)
+            for index in range(flat_source.shape[0]):
+                flat[index] = _snapshot_value(
+                    flat_source[index],
+                    path=f"{path}[{index}]",
+                    active=active,
+                )
+            return flat.reshape(base.shape)
+        result = np.array(base, copy=True, subok=False)
+        for name in base.dtype.names:
+            if base.dtype.fields[name][0].hasobject:
+                result[name] = _snapshot_array(
+                    base[name], path=f"{path}.{name}", active=active
+                )
+        return result
+    finally:
+        active.remove(marker)

@@ -294,6 +294,10 @@ def generate_gpt_with_kv_cache(
     window saturates it is cleared and refilled from the cropped window, retaining
     the already allocated layer storage just like the historical cache path resets
     its dict cache at a sliding-window boundary.
+
+    The cache's lock is held from the empty-cache entry check until the generation
+    returns, so another generation or direct inference on the same cache waits
+    instead of interleaving its tokens with this one.
     """
     if not isinstance(model, GPT):
         raise TypeError("model must be a GPT")
@@ -308,10 +312,36 @@ def generate_gpt_with_kv_cache(
         cache = GPTKVCache(model)
     elif not isinstance(cache, GPTKVCache):
         raise TypeError("cache must be a GPTKVCache or None")
-    cache._assert_model(model)
-    if cache.length != 0:
-        raise ValueError("generation cache must be empty at entry")
+    with cache._lock:
+        cache._assert_model(model)
+        if cache.length != 0:
+            raise ValueError("generation cache must be empty at entry")
+        return _generate_locked(
+            model,
+            idx,
+            max_new_tokens,
+            cache,
+            temperature=temperature,
+            top_k=top_k,
+            top_p=top_p,
+            strategy=strategy,
+            attention_mask=attention_mask,
+        )
 
+
+def _generate_locked(
+    model,
+    idx,
+    max_new_tokens,
+    cache,
+    *,
+    temperature,
+    top_k,
+    top_p,
+    strategy,
+    attention_mask,
+):
+    """Generation body; the caller holds ``cache._lock`` for the whole call."""
     idx = np.array(model._validate_token_batch(idx), dtype=np.int64, copy=True)
     mask = positions = None
     if attention_mask is not None:

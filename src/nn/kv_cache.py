@@ -14,7 +14,8 @@ by the repository:
 
 ``view()`` returns read-only live slices using the same ``{"k", "v"}`` mapping contract
 as the existing attention APIs. Those views share this buffer's storage and are intended
-for immediate inference use. Call ``snapshot()`` when an independently owned cache is
+for immediate inference use. They are built on a read-only buffer export, so their
+``writeable`` flag cannot be turned back on to modify cached values. Call ``snapshot()`` when an independently owned cache is
 needed across later ``clear()``, ``truncate()``, or reuse operations.
 """
 
@@ -228,11 +229,10 @@ class KVCacheBuffer:
             raise RuntimeError("cache length metadata is outside capacity")
 
     def _view_unlocked(self):
-        key = self._live_slice(self._k_storage).view()
-        value = self._live_slice(self._v_storage).view()
-        key.flags.writeable = False
-        value.flags.writeable = False
-        return {"k": key, "v": value}
+        return {
+            "k": self._live_slice(_readonly_alias(self._k_storage)),
+            "v": self._live_slice(_readonly_alias(self._v_storage)),
+        }
 
     def _live_slice(self, array):
         return array[..., : self._length, :]
@@ -252,13 +252,33 @@ class KVCacheBuffer:
 def _validate_array(name, value):
     if not isinstance(value, np.ndarray):
         raise TypeError(f"{name} must be a NumPy array")
+    if isinstance(value, np.ma.MaskedArray):
+        # The cache stores plain arrays; a mask would be dropped and masked
+        # entries (possibly NaN/inf) would be written as ordinary values.
+        raise TypeError(f"{name} must not be a masked array")
     if value.ndim < 2:
         raise ValueError(f"{name} must have at least two dimensions")
     if not np.issubdtype(value.dtype, np.floating):
         raise TypeError(f"{name} must have a real floating dtype")
-    if not np.isfinite(value).all():
+    # Check the raw data so an ndarray subclass cannot hide values from isfinite.
+    if not np.isfinite(value.view(np.ndarray)).all():
         raise ValueError(f"{name} must contain only finite values")
     return value
+
+
+def _readonly_alias(storage):
+    """Return a read-only array sharing ``storage`` that cannot be made writable.
+
+    A plain ``view()`` with ``writeable = False`` can be flipped back to writable by
+    any caller because its owner is writable. Building the alias on a read-only
+    memoryview leaves no writable owner in its base chain.
+    """
+    if storage.size == 0:
+        return np.frombuffer(b"", dtype=storage.dtype).reshape(storage.shape)
+    if not storage.flags.c_contiguous:
+        raise RuntimeError("cache backing storage must be C-contiguous")
+    buffer = memoryview(storage).cast("B").toreadonly()
+    return np.frombuffer(buffer, dtype=storage.dtype).reshape(storage.shape)
 
 
 def _layout_without_time(shape):
