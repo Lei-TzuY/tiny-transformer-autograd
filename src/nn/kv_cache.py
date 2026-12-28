@@ -287,15 +287,29 @@ def _readonly_alias(storage):
 
 
 class _ReadOnlyExport:
-    """Read-only array-interface export that keeps the backing storage alive."""
+    """Read-only array-interface export that keeps the backing storage alive.
 
-    __slots__ = ("_owner", "__array_interface__")
+    ``__array_interface__`` is a read-only property that builds a fresh mapping on
+    every access with the read-only data flag forced on. Callers can neither assign
+    a different interface nor edit the returned mapping to obtain a writable alias.
+    """
+
+    __slots__ = ("_owner",)
 
     def __init__(self, owner):
-        self._owner = owner
-        interface = dict(owner.__array_interface__)
+        object.__setattr__(self, "_owner", owner)
+
+    @property
+    def __array_interface__(self):
+        interface = dict(self._owner.__array_interface__)
         interface["data"] = (interface["data"][0], True)
-        self.__array_interface__ = interface
+        return interface
+
+    def __setattr__(self, name, value):
+        raise AttributeError("read-only KV cache export is immutable")
+
+    def __delattr__(self, name):
+        raise AttributeError("read-only KV cache export is immutable")
 
 
 def _layout_without_time(shape):

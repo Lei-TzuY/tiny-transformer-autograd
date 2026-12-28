@@ -126,7 +126,7 @@ class GPTKVCache:
                 self._model_versions = None
                 self._key_keep = None
             elif self._key_keep is not None:
-                self._key_keep = self._key_keep[:, :length].copy()
+                self._key_keep = _frozen_keep(self._key_keep[:, :length])
             return self
 
     def _assert_model(self, model):
@@ -279,7 +279,7 @@ def infer_gpt_with_kv_cache(
             if not initialized or final_len != past_len + time:
                 raise RuntimeError("GPT KV cache postcondition failed")
             cache._model_versions = after_versions if final_len > 0 else None
-            cache._key_keep = np.array(keep, dtype=bool, copy=True) if final_len > 0 else None
+            cache._key_keep = _frozen_keep(keep) if final_len > 0 else None
             return logits, cache
         except BaseException:
             cache._key_keep = entry_keep
@@ -433,6 +433,17 @@ def _model_versions(model):
             raise RuntimeError(f"model tensor {name!r} has invalid mutation-version metadata")
         result.append((name, identity, version))
     return tuple(result)
+
+
+def _frozen_keep(keep):
+    """Return an owned read-only bool copy of a keep mask.
+
+    Cache keep masks are only ever replaced, never edited in place, so forks may
+    share one array without copying it.
+    """
+    frozen = np.array(keep, dtype=bool, copy=True)
+    frozen.flags.writeable = False
+    return frozen
 
 
 def _check_cached_key_visibility(cached_keep, keep, past_len):

@@ -49,7 +49,7 @@ def fork_gpt_kv_cache(cache):
         if initialized and length > 0:
             snapshots = [buffer.snapshot() for buffer in cache._buffers]
         versions = cache._model_versions
-        key_keep = None if cache._key_keep is None else cache._key_keep.copy()
+        key_keep = cache._key_keep  # read-only and never edited in place
         model = cache._model
 
     child = GPTKVCache(model)

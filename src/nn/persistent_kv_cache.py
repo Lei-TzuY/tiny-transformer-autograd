@@ -34,6 +34,7 @@ from .attention import (
 from .beam import _rank_beam_tokens
 from .gpt_kv_cache import (
     _check_cached_key_visibility,
+    _frozen_keep,
     _model_versions,
     _validate_keep_mask_through_model,
 )
@@ -446,7 +447,9 @@ def fork_persistent_gpt_kv_cache(cache):
 
         states = cache._entry_state_unlocked()
         versions = cache._model_versions
-        key_keep = None if cache._key_keep is None else cache._key_keep.copy()
+        # Stored keep masks are read-only and replaced, never edited, so sharing the
+        # same array keeps fork cost independent of prefix length.
+        key_keep = cache._key_keep
         model = cache._model
 
     child = PersistentGPTKVCache(model)
@@ -537,7 +540,7 @@ def infer_gpt_with_persistent_kv_cache(
             if not initialized or final_len != past_len + time:
                 raise RuntimeError("persistent GPT KV cache postcondition failed")
             cache._model_versions = after_versions
-            cache._key_keep = np.array(keep, dtype=bool, copy=True)
+            cache._key_keep = _frozen_keep(keep)
             return logits, cache
         except BaseException:
             cache._key_keep = entry_keep

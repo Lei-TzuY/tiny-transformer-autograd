@@ -512,3 +512,72 @@ def test_checkpoint_kv_heads_treats_null_as_query_heads():
 
     state = {"metadata": {"model_config": {"num_heads": 4, "num_kv_heads": None}}}
     assert training_cli._checkpoint_kv_heads(state) == 4
+
+
+# ---------------------------------------------------------------------------
+# Final focused repair regressions
+
+
+def _terminal_export(array):
+    while isinstance(array, np.ndarray):
+        array = array.base
+    return array
+
+
+def test_view_export_interface_cannot_be_edited_into_a_writable_alias():
+    cache = KVCacheBuffer(2)
+    view = cache.append(_chunk(value=1.0), _chunk(value=2.0))
+    export = _terminal_export(view["k"])
+
+    interface = export.__array_interface__
+    interface["data"] = (interface["data"][0], False)
+    alias = np.asarray(export)
+    assert not alias.flags.writeable
+    with pytest.raises(ValueError):
+        alias.flags.writeable = True
+
+    with pytest.raises((AttributeError, TypeError)):
+        export.__array_interface__ = dict(interface)
+    with pytest.raises((AttributeError, TypeError)):
+        export._owner = np.zeros(1)
+
+    np.testing.assert_array_equal(cache.snapshot()["k"], _chunk(value=1.0))
+
+
+def test_checkpoint_conversion_detaches_sets_inside_object_arrays():
+    checkpoint, blob = _checkpoint_with_object_metadata()
+    tags = {"alpha", "beta"}
+    frozen = frozenset({1, 2})
+    blob[2] = tags
+    checkpoint["metadata"]["frozen"] = frozen
+    checkpoint["metadata"]["raw"] = bytearray(b"ab")
+
+    converted = convert_gpt_checkpoint_kv_heads(checkpoint, 4)
+    copied = converted["metadata"]["blob"][2]
+    assert copied == {"alpha", "beta"} and copied is not tags
+    tags.add("late")
+    assert copied == {"alpha", "beta"}
+    assert converted["metadata"]["frozen"] == frozen
+    raw = converted["metadata"]["raw"]
+    checkpoint["metadata"]["raw"][0] = ord("z")
+    assert raw == bytearray(b"ab")
+
+
+def test_persistent_fork_shares_read_only_keep_mask_without_copying():
+    from nn import PersistentGPTKVCache, infer_gpt_with_persistent_kv_cache
+
+    model = _gpt()
+    cache = PersistentGPTKVCache(model)
+    infer_gpt_with_persistent_kv_cache(model, _tokens(1, 2, 3), cache)
+    child = cache.fork()
+    assert child._key_keep is cache._key_keep
+    assert not cache._key_keep.flags.writeable
+    # The child still enforces the inherited visibility after the O(1) fork.
+    with pytest.raises(ValueError, match="cached"):
+        infer_gpt_with_persistent_kv_cache(
+            model, _tokens(4), child,
+            attention_mask=np.array([[False, True, True, True]]),
+        )
+    infer_gpt_with_persistent_kv_cache(model, _tokens(4), child)
+    assert cache.length == 3 and child.length == 4
+    assert cache._key_keep.shape == (1, 3)

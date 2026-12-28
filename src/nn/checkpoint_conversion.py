@@ -271,6 +271,22 @@ def _snapshot_value(value, *, path, active):
         finally:
             active.remove(marker)
 
+    if isinstance(value, (set, frozenset)):
+        marker = id(value)
+        if marker in active:
+            raise ValueError(f"cyclic set is not supported at {path}")
+        active.add(marker)
+        try:
+            items = [
+                _snapshot_value(item, path=f"{path}{{}}", active=active)
+                for item in value
+            ]
+            return frozenset(items) if isinstance(value, frozenset) else set(items)
+        finally:
+            active.remove(marker)
+    if isinstance(value, bytearray):
+        return bytearray(value)
+
     # Checkpoint metadata is intentionally extensible. Immutable/opaque trusted
     # pickle metadata is preserved by reference rather than invoking arbitrary
     # user-defined deepcopy hooks. All built-in checkpoint arrays/containers are
